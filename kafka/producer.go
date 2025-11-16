@@ -40,14 +40,24 @@ func (p *Producer) Connect(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	// Use config values if available, otherwise use defaults
+	batchSize := 100
+	batchTimeout := 10 * time.Millisecond
+	if p.config.BatchSize > 0 {
+		batchSize = p.config.BatchSize
+	}
+	if p.config.BatchTimeout > 0 {
+		batchTimeout = p.config.BatchTimeout
+	}
+
 	p.writer = &kafka.Writer{
 		Addr:         kafka.TCP(p.config.Brokers...),
 		Topic:        p.config.Topic,
 		Balancer:     &kafka.LeastBytes{},
 		RequiredAcks: kafka.RequireAll,
 		Compression:  kafka.Snappy,
-		BatchSize:    100,
-		BatchTimeout: 10 * time.Millisecond,
+		BatchSize:    batchSize,
+		BatchTimeout: batchTimeout,
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 		ErrorLogger: kafka.LoggerFunc(func(msg string, args ...interface{}) {

@@ -164,55 +164,60 @@ func (sc *SolanaClient) ProcessTransactionsInBlock(ctx context.Context, blockInt
 		addressSet[addr] = true
 	}
 
-	for _, tx := range block.Transactions {
-		if tx.Meta == nil || tx.Transaction == nil {
+	for i, tx := range block.Transactions {
+		if tx.Meta == nil {
 			continue
 		}
 
-		involvedAddresses := sc.getInvolvedAddresses(tx)
-		var relevantAddresses []string
+		// Use transaction index as signature identifier since we can't easily extract it
+		signature := fmt.Sprintf("tx_%d", i)
 
-		for _, addr := range involvedAddresses {
-			if addressSet[addr] {
-				relevantAddresses = append(relevantAddresses, addr)
-			}
-		}
+		balanceChanges := sc.calculateBalanceChanges(tx, monitoredAddresses)
 
-		if len(relevantAddresses) > 0 {
-			signature := "unknown"
+		// Create events for balance changes
+		for addr, change := range balanceChanges {
+			var source, destination string
+			var amount uint64
 
-			balanceChanges := sc.calculateBalanceChanges(tx, relevantAddresses)
-
-			for addr, change := range balanceChanges {
-				var source, destination string
-				var amount uint64
-
-				if change > 0 {
-					destination = addr
-					amount = uint64(change)
-				} else if change < 0 {
-					source = addr
-					amount = uint64(-change)
-				} else {
-					continue
+			if change > 0 {
+				destination = addr
+				amount = uint64(change)
+				// Try to find the source address from other balance changes
+				for otherAddr, otherChange := range balanceChanges {
+					if otherAddr != addr && otherChange < 0 {
+						source = otherAddr
+						break
+					}
 				}
-
-				event := &models.TransactionEvent{
-					EventID:       fmt.Sprintf("sol_%s_%s_%d", signature, addr, time.Now().UnixNano()),
-					Timestamp:     sc.getBlockTime(block),
-					Blockchain:    "solana",
-					TransactionID: signature,
-					BlockHeight:   block.ParentSlot + 1, // Approximate block height
-					Source:        source,
-					Destination:   destination,
-					Amount:        strconv.FormatUint(amount, 10),
-					Fees:          strconv.FormatUint(tx.Meta.Fee, 10),
-					Confirmations: sc.calculateConfirmations(ctx, block.ParentSlot+1),
-					Status:        sc.getTransactionStatus(tx.Meta),
-					RawData:       map[string]interface{}{"solana_tx": tx},
+			} else if change < 0 {
+				source = addr
+				amount = uint64(-change)
+				// Try to find the destination address from other balance changes
+				for otherAddr, otherChange := range balanceChanges {
+					if otherAddr != addr && otherChange > 0 {
+						destination = otherAddr
+						break
+					}
 				}
-				events = append(events, event)
+			} else {
+				continue
 			}
+
+			event := &models.TransactionEvent{
+				EventID:       fmt.Sprintf("sol_%s_%s_%d", signature, addr, time.Now().UnixNano()),
+				Timestamp:     sc.getBlockTime(block),
+				Blockchain:    "solana",
+				TransactionID: signature,
+				BlockHeight:   block.ParentSlot + 1,
+				Source:        source,
+				Destination:   destination,
+				Amount:        strconv.FormatUint(amount, 10),
+				Fees:          strconv.FormatUint(tx.Meta.Fee, 10),
+				Confirmations: sc.calculateConfirmations(ctx, block.ParentSlot+1),
+				Status:        sc.getTransactionStatus(tx.Meta),
+				RawData:       map[string]interface{}{"solana_tx": tx},
+			}
+			events = append(events, event)
 		}
 	}
 
@@ -237,8 +242,33 @@ func (sc *SolanaClient) IsHealthy(ctx context.Context) bool {
 
 func (sc *SolanaClient) getInvolvedAddresses(tx rpc.TransactionWithMeta) []string {
 	var addresses []string
+	addressMap := make(map[string]bool)
 
-	fmt.Println(tx) // TODO: Implement this in production
+	// Extract addresses from token balance changes
+	if tx.Meta != nil {
+		if tx.Meta.PreTokenBalances != nil {
+			for _, balance := range tx.Meta.PreTokenBalances {
+				if balance.Owner != nil {
+					addr := balance.Owner.String()
+					if !addressMap[addr] {
+						addressMap[addr] = true
+						addresses = append(addresses, addr)
+					}
+				}
+			}
+		}
+		if tx.Meta.PostTokenBalances != nil {
+			for _, balance := range tx.Meta.PostTokenBalances {
+				if balance.Owner != nil {
+					addr := balance.Owner.String()
+					if !addressMap[addr] {
+						addressMap[addr] = true
+						addresses = append(addresses, addr)
+					}
+				}
+			}
+		}
+	}
 
 	return addresses
 }
@@ -250,7 +280,57 @@ func (sc *SolanaClient) calculateBalanceChanges(tx rpc.TransactionWithMeta, moni
 		return changes
 	}
 
-	fmt.Println(monitoredAddresses) // TODO: Implement this in production
+	// Create a set of monitored addresses for quick lookup
+	monitoredSet := make(map[string]bool)
+	for _, addr := range monitoredAddresses {
+		monitoredSet[addr] = true
+	}
+
+	// Note: We can't easily access account keys from the transaction data structure
+	// So we rely on token balance changes which are more reliable for tracking transfers
+	// In a production system, you might want to decode the transaction to get account keys
+
+	// Calculate token balance changes
+	if tx.Meta.PreTokenBalances != nil && tx.Meta.PostTokenBalances != nil {
+		preTokenMap := make(map[string]*rpc.TokenBalance)
+		for _, balance := range tx.Meta.PreTokenBalances {
+			if balance.Owner != nil {
+				key := fmt.Sprintf("%s_%s", balance.Owner.String(), balance.Mint.String())
+				preTokenMap[key] = &balance
+			}
+		}
+
+		for _, postBalance := range tx.Meta.PostTokenBalances {
+			if postBalance.Owner != nil {
+				ownerAddr := postBalance.Owner.String()
+				if monitoredSet[ownerAddr] {
+					key := fmt.Sprintf("%s_%s", ownerAddr, postBalance.Mint.String())
+					preBalance, exists := preTokenMap[key]
+
+					var preAmount, postAmount int64
+					if exists && preBalance.UiTokenAmount.Amount != "" {
+						if amount, err := strconv.ParseInt(preBalance.UiTokenAmount.Amount, 10, 64); err == nil {
+							preAmount = amount
+						}
+					}
+					if postBalance.UiTokenAmount.Amount != "" {
+						if amount, err := strconv.ParseInt(postBalance.UiTokenAmount.Amount, 10, 64); err == nil {
+							postAmount = amount
+						}
+					}
+
+					change := postAmount - preAmount
+					if change != 0 {
+						if existing, ok := changes[ownerAddr]; ok {
+							changes[ownerAddr] = existing + change
+						} else {
+							changes[ownerAddr] = change
+						}
+					}
+				}
+			}
+		}
+	}
 
 	return changes
 }

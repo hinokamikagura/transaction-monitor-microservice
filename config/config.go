@@ -46,9 +46,11 @@ type SolanaConfig struct {
 }
 
 type KafkaConfig struct {
-	Brokers []string `json:"brokers"`
-	Topic   string   `json:"topic"`
-	GroupID string   `json:"group_id"`
+	Brokers      []string      `json:"brokers"`
+	Topic        string        `json:"topic"`
+	GroupID      string        `json:"group_id"`
+	BatchSize    int           `json:"batch_size"`
+	BatchTimeout time.Duration `json:"batch_timeout"`
 }
 
 type UserAddresses struct {
@@ -62,6 +64,7 @@ type ServiceConfig struct {
 	ShutdownTimeout time.Duration `json:"shutdown_timeout"`
 	WorkerPoolSize  int           `json:"worker_pool_size"`
 	BatchSize       int           `json:"batch_size"`
+	HTTPPort        int           `json:"http_port"`
 }
 
 func LoadConfig() (*Config, error) {
@@ -87,15 +90,18 @@ func LoadConfig() (*Config, error) {
 			Network: getEnv("SOLANA_NETWORK", "mainnet-beta"),
 		},
 		Kafka: KafkaConfig{
-			Brokers: strings.Split(getEnv("KAFKA_BROKERS", "localhost:9092"), ","),
-			Topic:   getEnv("KAFKA_TOPIC", "blockchain-transactions"),
-			GroupID: getEnv("KAFKA_GROUP_ID", "blockchain-monitor"),
+			Brokers:      strings.Split(getEnv("KAFKA_BROKERS", "localhost:9092"), ","),
+			Topic:        getEnv("KAFKA_TOPIC", "blockchain-transactions"),
+			GroupID:      getEnv("KAFKA_GROUP_ID", "blockchain-monitor"),
+			BatchSize:    getEnvInt("KAFKA_BATCH_SIZE", 100),
+			BatchTimeout: getEnvDuration("KAFKA_BATCH_TIMEOUT", 10*time.Millisecond),
 		},
 		Service: ServiceConfig{
 			LogLevel:        getEnv("LOG_LEVEL", "info"),
 			ShutdownTimeout: getEnvDuration("SHUTDOWN_TIMEOUT", 30*time.Second),
 			WorkerPoolSize:  getEnvInt("WORKER_POOL_SIZE", 10),
 			BatchSize:       getEnvInt("BATCH_SIZE", 100),
+			HTTPPort:        getEnvInt("HTTP_PORT", 8080),
 		},
 	}
 

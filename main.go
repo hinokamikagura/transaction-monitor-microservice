@@ -9,10 +9,12 @@ import (
 
 	"blockchain-monitor/blockchain"
 	"blockchain-monitor/config"
+	"blockchain-monitor/internal/server"
 	"blockchain-monitor/kafka"
 	"blockchain-monitor/monitor"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sync/errgroup"
 )
 
 func main() {
@@ -75,6 +77,18 @@ func main() {
 
 	logger.Info("Blockchain monitoring service started successfully")
 
+	// Start HTTP server for health checks and metrics
+	httpServer := server.NewServer(monitoringService, logger, cfg.Service.HTTPPort)
+	serverCtx, serverCancel := context.WithCancel(ctx)
+	defer serverCancel()
+
+	group, groupCtx := errgroup.WithContext(serverCtx)
+	group.Go(func() error {
+		return httpServer.Start(groupCtx)
+	})
+
+	logger.WithField("port", cfg.Service.HTTPPort).Info("HTTP server started")
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
@@ -84,7 +98,13 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.Service.ShutdownTimeout)
 	defer shutdownCancel()
 
-	logger.Info("Stopping monitoring service...")
+	logger.Info("Stopping services...")
+
+	serverCancel()
+	if err := httpServer.Stop(shutdownCtx); err != nil {
+		logger.WithError(err).Error("Error stopping HTTP server")
+	}
+
 	if err := monitoringService.Stop(shutdownCtx); err != nil {
 		logger.WithError(err).Error("Error stopping monitoring service")
 	}

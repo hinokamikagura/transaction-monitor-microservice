@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"time"
@@ -59,10 +60,21 @@ func DefaultRetryConfig() RetryConfig {
 }
 
 func Retry(config RetryConfig, fn func() error) error {
+	return RetryWithContext(context.Background(), config, fn)
+}
+
+func RetryWithContext(ctx context.Context, config RetryConfig, fn func() error) error {
 	var lastErr error
 	delay := config.InitialDelay
 
 	for attempt := 1; attempt <= config.MaxAttempts; attempt++ {
+		// Check if context is cancelled
+		select {
+		case <-ctx.Done():
+			return WrapError(ctx.Err(), "context cancelled during retry")
+		default:
+		}
+
 		if err := fn(); err != nil {
 			lastErr = err
 
@@ -70,7 +82,15 @@ func Retry(config RetryConfig, fn func() error) error {
 				return WrapError(lastErr, fmt.Sprintf("failed after %d attempts", config.MaxAttempts))
 			}
 
-			time.Sleep(delay)
+			// Wait with context cancellation support
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return WrapError(ctx.Err(), "context cancelled during retry")
+			case <-timer.C:
+			}
+
 			delay = time.Duration(float64(delay) * config.Multiplier)
 			if delay > config.MaxDelay {
 				delay = config.MaxDelay
